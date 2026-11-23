@@ -1,0 +1,73 @@
+{
+  "labels": [
+    "_silence_",
+    "_unknown_",
+    "yes",
+    "no",
+    "up",
+    "down",
+    "left",
+    "right",
+    "on",
+    "off",
+    "stop",
+    "go"
+  ],
+  "seed": 0,
+  "splits": {
+    "train": {
+      "clips": 87920,
+      "per_label": {
+        "_silence_": 3077,
+        "_unknown_": 54074,
+        "yes": 3228,
+        "no": 3130,
+        "up": 2948,
+        "down": 3134,
+        "left": 3037,
+        "right": 3019,
+        "on": 3086,
+        "off": 2970,
+        "stop": 3111,
+        "go": 3106
+      },
+      "manifest_sha256": "f20fa16d7d3c3dcf7142d3081a25af47b3361acb9ae47b5455e5d13973d72f02"
+    },
+    "validation": {
+      "clips": 10352,
+      "per_label": {
+        "_silence_": 371,
+        "_unknown_": 6278,
+        "yes": 397,
+        "no": 406,
+        "up": 350,
+        "down": 377,
+        "left": 352,
+        "right": 363,
+        "on": 363,
+        "off": 373,
+        "stop": 350,
+        "go": 372
+      },
+      "manifest_sha256": "003d9ac6042eb8c66b94dfcf10803559befb7958dc03ebe6c97fe8ffcee4d211"
+    },
+    "test": {
+      "clips": 4890,
+      "per_label": {
+        "_silence_": 408,
+        "_unknown_": 408,
+        "yes": 419,
+        "no": 405,
+        "up": 425,
+        "down": 406,
+        "left": 412,
+        "right": 396,
+        "on": 396,
+        "off": 402,
+        "stop": 411,
+        "go": 402
+      },
+      "manifest_sha256": "53d16065ad2bec4aa4814e627149c2572b71de82f8434f940eecc62e3c3c08e2"
+    }
+  }
+}

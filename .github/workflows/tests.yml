@@ -1,0 +1,51 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pip install -e . --no-deps
+      - run: python -m pytest -v
+
+  c-runtime:
+    # The runtime must build warning-free with gcc and clang, and the sanitizer
+    # build catches out-of-bounds accesses and undefined behaviour.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+        sanitize: [OFF, ON]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DTA_SANITIZE=${{ matrix.sanitize }}
+      - run: cmake --build build -j
+      - run: ctest --test-dir build --output-on-failure -V
+
+  c-cortex-m-build:
+    # No board in CI: this only proves the runtime compiles for a Cortex-M4F
+    # with -Werror (no hosted-only calls, no heap). It runs nothing.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
+      - name: Compile the runtime for Cortex-M4F
+        run: |
+          for f in runtime/src/*.c; do
+            arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
+              -Os -Wall -Wextra -Wpedantic -Wconversion -Werror -ffreestanding \
+              -Iruntime/include -c "$f" -o "/tmp/$(basename "$f" .c).o"
+          done
+          arm-none-eabi-size /tmp/*.o

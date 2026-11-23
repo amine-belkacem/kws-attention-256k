@@ -1,0 +1,5 @@
+# Versions I ran milestone 0 with (Python 3.12). PyTorch joins in milestone 1.
+pytest==9.2.0
+numpy==2.5.4
+cmake==4.4.5
+ninja==1.13.2
