@@ -9,3 +9,6 @@ __pycache__/
 
 # C builds
 build*/
+
+# training logs
+*.log
