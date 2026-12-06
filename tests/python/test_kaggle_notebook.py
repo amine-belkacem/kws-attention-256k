@@ -1,6 +1,8 @@
-"""The Kaggle notebook must carry the files byte for byte."""
+"""The Kaggle bootstrap must carry the files byte for byte."""
 
+import base64
 import importlib.util
+import re
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "build_kaggle_notebook.py"
@@ -8,23 +10,29 @@ spec = importlib.util.spec_from_file_location("build_kaggle_notebook", SCRIPT)
 nbmod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(nbmod)
 
-
-def test_round_trip_keeps_files_identical():
-    files = {
-        "tools/a.py": "x = 1\n\n\ndef f():\n    return '%%writefile'\n",
-        "splits/s.json": '{"a": 1}\n',
-        "empty.py": "",
-    }
-    back = nbmod.extract(nbmod.build(files, "abc1234"))
-    for rel, content in files.items():
-        assert back.get(rel) == content, f"ECHEC {rel} : obtenu {back.get(rel)!r}, attendu {content!r}"
-    assert set(back) == set(files), f"ECHEC fichiers : obtenu {sorted(back)}, attendu {sorted(files)}"
+FILES = {
+    "tools/a.py": b"x = 1\n\n\ndef f():\n    return '%%writefile'\n",
+    "splits/s.json": b'{"a": 1}\n',
+    "empty.py": b"",
+}
 
 
-def test_commit_is_written_in_the_notebook():
-    nb = nbmod.build({"a.py": "pass\n"}, "deadbee")
-    text = "".join("".join(c["source"]) for c in nb["cells"])
-    assert 'COMMIT = "deadbee"' in text, "ECHEC le commit n'apparait pas dans le notebook"
+def test_pack_unpack_round_trip():
+    back = nbmod.unpack(nbmod.pack(FILES))
+    assert back == FILES, f"ECHEC aller-retour : obtenu {sorted(back)}, attendu {sorted(FILES)}"
+
+
+def test_pack_is_deterministic():
+    assert nbmod.pack(FILES) == nbmod.pack(dict(reversed(list(FILES.items())))), "ECHEC archive non deterministe"
+
+
+def test_cell_decodes_to_the_same_archive():
+    archive = nbmod.pack(FILES)
+    cell = nbmod.bootstrap_cell(archive, "abc1234")
+    blob = re.match(r'B = "([A-Za-z0-9+/=]+)"\n', cell)
+    assert blob, "ECHEC premiere ligne de la cellule mal formee"
+    assert base64.b64decode(blob.group(1)) == archive, "ECHEC le blob ne redonne pas l'archive"
+    assert 'os.environ["KWSATT_GIT_COMMIT"] = "abc1234"' in cell, "ECHEC commit absent de la cellule"
 
 
 def test_every_embedded_file_exists():

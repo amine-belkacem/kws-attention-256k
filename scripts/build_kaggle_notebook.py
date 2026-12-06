@@ -1,11 +1,15 @@
-"""Build notebooks/kaggle_j1.ipynb, the notebook that runs milestone 1 on a
-Kaggle GPU.
+"""Build the Kaggle bootstrap for milestone 1.
 
-The repository is private, so Kaggle can't clone it. Instead the notebook
-carries a copy of the files it needs, one %%writefile cell per file, and the
-commit they were taken from. To keep that claim true, the build refuses to run
-when any embedded file differs from HEAD (unless --allow-dirty, for trying
-things out).
+The repository is private, so Kaggle can't clone it. Instead a single notebook
+cell carries the files it needs as one base64 tar.gz, plus the commit they
+were taken from, and then runs scripts/kaggle_j1.py. The cell prints the
+SHA-256 of the archive it decoded, so I can check that what reached Kaggle is
+exactly what was built here. The build refuses to run when an embedded file
+differs from HEAD (unless --allow-dirty, for trying things out).
+
+Outputs:
+  notebooks/kaggle_j1_bootstrap.py   the cell, as plain text (to paste or type)
+  notebooks/kaggle_j1.ipynb          the same cell in a notebook (to import)
 
     python scripts/build_kaggle_notebook.py
 """
@@ -13,13 +17,18 @@ things out).
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import io
 import json
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-OUT = REPO / "notebooks" / "kaggle_j1.ipynb"
+OUT_DIR = REPO / "notebooks"
+WORKDIR = "/tmp/kws"
 
 # Everything the Kaggle run needs, relative to the repository root.
 EMBEDDED = [
@@ -35,6 +44,7 @@ EMBEDDED = [
     "scripts/prepare_data.py",
     "scripts/train_dscnn.py",
     "scripts/report_j1.py",
+    "scripts/kaggle_j1.py",
     "tests/python/test_features.py",
     "tests/python/test_dataset.py",
     "tests/python/test_dscnn_quant.py",
@@ -46,129 +56,59 @@ def git(*args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=REPO, text=True).strip()
 
 
-def md(text: str) -> dict:
-    return {"cell_type": "markdown", "metadata": {}, "source": text.strip("\n").splitlines(keepends=True)}
+def pack(files: dict[str, bytes]) -> bytes:
+    """Deterministic tar.gz: sorted names, fixed mtime and owner."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
+        for name in sorted(files):
+            info = tarfile.TarInfo(name)
+            info.size = len(files[name])
+            info.mtime = 0
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(files[name]))
+    return buf.getvalue()
 
 
-def code(text: str, raw: bool = False) -> dict:
-    """raw=True keeps the text untouched (embedded files must stay byte for byte)."""
-    body = text if raw else text.strip("\n")
-    return {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
-            "source": body.splitlines(keepends=True)}
+def unpack(archive: bytes) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
 
 
-def build(files: dict[str, str], commit: str) -> dict:
-    """Notebook JSON for the given {relative path: content} and commit id."""
-    cells = [
-        md(f"""
-# kws-attention-256k: milestone 1 on Kaggle
+def bootstrap_cell(archive: bytes, commit: str) -> str:
+    """One line for the blob (no brackets or quotes inside it, so an editor
+    that auto-closes them can't damage it), then the unpack-and-run code."""
+    b64 = base64.b64encode(archive).decode("ascii")
+    return (
+        f'B = "{b64}"\n'
+        f"import base64, hashlib, io, os, runpy, sys, tarfile\n"
+        f"d = base64.b64decode(B)\n"
+        f'print("archive sha256", hashlib.sha256(d).hexdigest(), len(d), "bytes")\n'
+        f'tarfile.open(fileobj=io.BytesIO(d), mode="r:gz").extractall("{WORKDIR}", filter="data")\n'
+        f'os.environ["KWSATT_GIT_COMMIT"] = "{commit}"\n'
+        f'sys.argv = ["kaggle_j1.py"]\n'
+        f'runpy.run_path("{WORKDIR}/scripts/kaggle_j1.py", run_name="__main__")\n'
+    )
 
-DS-CNN baseline on Speech Commands v2, float training then int8 QAT, seeds 0-2.
-The code below is a copy of the private GitHub repository at commit `{commit}`;
-no experiment logic lives in the notebook itself, it only writes the files and
-runs the same scripts I run locally.
 
-Settings needed: **Accelerator = GPU**, **Internet = on** (to download the dataset).
-Results go to `/kaggle/working/results/` and are zipped at the end.
-"""),
-        code(f"""
-COMMIT = "{commit}"
-SEEDS = [0, 1, 2]
-WORKDIR = "/tmp/kws"            # code + data, not part of the saved output
-DATA = WORKDIR + "/data"
-OUT = "/kaggle/working/results"
-"""),
-        code("""
-!nvidia-smi --query-gpu=name,memory.total --format=csv
-!python --version
-!nproc
-!free -g | head -2
-!df -h /tmp | tail -1
-"""),
-        code("""
-import os
-dirs = {os.path.dirname(p) for p in """ + json.dumps(sorted(files)) + """}
-for d in dirs:
-    os.makedirs(os.path.join(WORKDIR, d), exist_ok=True)
-os.makedirs(OUT, exist_ok=True)
-open(f"{OUT}/commit.txt", "w").write(COMMIT + "\\n")
-"""),
-    ]
-    for rel in sorted(files):
-        cells.append(code(f"%%writefile {{WORKDIR}}/{rel}\n" + files[rel], raw=True))
-    cells += [
-        code("""
-# Torch with CUDA is preinstalled; the package itself is installed without dependencies.
-!pip install -q pytest
-!cd {WORKDIR} && pip install -q -e . --no-deps
-!pip list 2>/dev/null | grep -iE "^(torch|numpy|matplotlib|pytest) "
-"""),
-        code("""
-# Same Python test suite as the GitHub CI, on the Kaggle environment.
-!cd {WORKDIR} && python -m pytest -q -p no:warnings
-"""),
-        code("""
-# Download (2.5 GB), SHA-256 check, extraction, manifests, log-mel features.
-# The committed split summary is kept aside first: the rebuilt splits must match it exactly.
-!cp {WORKDIR}/splits/summary.json {WORKDIR}/splits/summary_expected.json
-!cd {WORKDIR} && python -u scripts/prepare_data.py --data {DATA} --download
-"""),
-        code("""
-import json
-expected = json.load(open(f"{WORKDIR}/splits/summary_expected.json"))
-rebuilt = json.load(open(f"{WORKDIR}/splits/summary.json"))
-for split in ("train", "validation", "test"):
-    e, r = expected["splits"][split], rebuilt["splits"][split]
-    assert e == r, f"ECHEC split {split}: rebuilt {r['clips']} clips / {r['manifest_sha256']}, " \\
-                   f"expected {e['clips']} / {e['manifest_sha256']}"
-    print(f"{split}: {r['clips']} clips, manifest identical to the committed one")
-"""),
-        code("""
-# Smoke test on the GPU before the real runs (results thrown away).
-!cd {WORKDIR} && python -u scripts/train_dscnn.py --seed 99 --epochs 1 --qat-epochs 1 --freeze-observers 0 \\
-    --max-train-clips 6000 --device cuda --data {DATA}/features --out /tmp/smoke
-"""),
-        code("""
-# The campaign: 30 float epochs + 8 QAT epochs per seed. A finished seed is skipped on a rerun.
-import os, subprocess
-os.environ["KWSATT_GIT_COMMIT"] = COMMIT
-for seed in SEEDS:
-    if os.path.exists(f"{OUT}/j1/dscnn_seed{seed}.json"):
-        print(f"seed {seed} already done"); continue
-    with open(f"{OUT}/j1_seed{seed}.log", "w") as log:
-        proc = subprocess.run(["python", "-u", "scripts/train_dscnn.py", "--seed", str(seed), "--device", "cuda",
-                               "--data", f"{DATA}/features", "--out", f"{OUT}/j1"],
-                              cwd=WORKDIR, stdout=log, stderr=subprocess.STDOUT)
-    print(open(f"{OUT}/j1_seed{seed}.log").read()[-400:])
-    assert proc.returncode == 0, f"seed {seed} failed, see j1_seed{seed}.log"
-"""),
-        code("""
-!cd {WORKDIR} && python scripts/report_j1.py --results {OUT}/j1 --figures {OUT}/figures
-!cd /kaggle/working && zip -qr results_j1.zip results && ls -la results_j1.zip
-"""),
-    ]
-    return {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python",
-                                                        "name": "python3"},
-                                         "language_info": {"name": "python"}},
+def notebook(cell: str, commit: str) -> dict:
+    intro = (
+        "# kws-attention-256k: milestone 1 on Kaggle\n\n"
+        f"DS-CNN baseline, float then int8 QAT, seeds 0-2. The cell below carries the code of the private "
+        f"repository at commit `{commit}` and runs `scripts/kaggle_j1.py`.\n\n"
+        "Settings needed: **Accelerator = GPU**, **Internet = on**. Output: `/kaggle/working/results_j1.zip`."
+    )
+    return {"cells": [{"cell_type": "markdown", "metadata": {}, "source": intro.splitlines(keepends=True)},
+                      {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
+                       "source": cell.splitlines(keepends=True)}],
+            "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                         "language_info": {"name": "python"}},
             "nbformat": 4, "nbformat_minor": 5}
-
-
-def extract(notebook: dict) -> dict[str, str]:
-    """Inverse of build for the embedded files (used by the tests)."""
-    files = {}
-    prefix = "%%writefile {WORKDIR}/"
-    for cell in notebook["cells"]:
-        src = "".join(cell["source"])
-        if cell["cell_type"] == "code" and src.startswith(prefix):
-            first, _, body = src.partition("\n")
-            files[first[len(prefix):]] = body
-    return files
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--allow-dirty", action="store_true")
-    ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
     args = ap.parse_args()
 
     dirty = git("status", "--porcelain", "--", *EMBEDDED)
@@ -176,10 +116,17 @@ def main() -> int:
         print("embedded files differ from HEAD, commit first:\n" + dirty, file=sys.stderr)
         return 1
     commit = git("rev-parse", "--short", "HEAD") + ("-dirty" if dirty else "")
-    files = {rel: (REPO / rel).read_text(encoding="utf-8") for rel in EMBEDDED}
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(build(files, commit), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"{args.out} written, {len(files)} files embedded, commit {commit}")
+    # Read as text and re-encode, so Windows CRLF working copies give LF files.
+    files = {rel: (REPO / rel).read_text(encoding="utf-8").encode("utf-8") for rel in EMBEDDED}
+    archive = pack(files)
+    cell = bootstrap_cell(archive, commit)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "kaggle_j1_bootstrap.py").write_bytes(cell.encode("ascii"))
+    (args.out_dir / "kaggle_j1.ipynb").write_bytes(
+        (json.dumps(notebook(cell, commit), indent=1) + "\n").encode("utf-8"))
+    print(f"commit {commit}, {len(files)} files, archive {len(archive)} bytes, "
+          f"sha256 {hashlib.sha256(archive).hexdigest()}, cell {len(cell)} characters")
     return 0
 
 
