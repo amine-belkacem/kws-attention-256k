@@ -88,13 +88,16 @@ def time_shift(x: torch.Tensor, shifts: torch.Tensor, fill: torch.Tensor) -> tor
     """Shift each example along time by shifts[i] frames (positive = later),
     filling the uncovered frames with `fill` (shape (mels,))."""
     n, t, _ = x.shape
-    src = torch.arange(t).unsqueeze(0) - shifts.unsqueeze(1)  # (n, t) source frame per output frame
+    src = torch.arange(t, device=x.device).unsqueeze(0) - shifts.to(x.device).unsqueeze(1)
     valid = (src >= 0) & (src < t)
     gathered = torch.gather(x, 1, src.clamp(0, t - 1).unsqueeze(-1).expand_as(x))
-    return torch.where(valid.unsqueeze(-1), gathered, fill.expand_as(x))
+    return torch.where(valid.unsqueeze(-1), gathered, fill.to(x.device).expand_as(x))
 
 
 class Augment:
+    """Random draws always come from a CPU generator and are then moved to the
+    data's device, so a given seed gives the same augmentation on CPU and GPU."""
+
     def __init__(self, fill: np.ndarray, max_shift: int = 5, max_time_mask: int = 8,
                  max_freq_mask: int = 6) -> None:
         self.fill = torch.from_numpy(fill)
@@ -104,6 +107,7 @@ class Augment:
 
     def __call__(self, x: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
         n, t, f = x.shape
+        dev = x.device
         shifts = torch.randint(-self.max_shift, self.max_shift + 1, (n,), generator=gen)
         x = time_shift(x, shifts, self.fill)
         # One time mask and one frequency mask per example, set to 0 (= band mean).
@@ -111,18 +115,27 @@ class Augment:
         t0 = (torch.rand((n, 1), generator=gen) * (t - tw + 1)).long()
         fw = torch.randint(0, self.max_freq_mask + 1, (n, 1), generator=gen)
         f0 = (torch.rand((n, 1), generator=gen) * (f - fw + 1)).long()
-        tt = torch.arange(t).unsqueeze(0)
-        ff = torch.arange(f).unsqueeze(0)
+        tw, t0, fw, f0 = (v.to(dev) for v in (tw, t0, fw, f0))
+        tt = torch.arange(t, device=dev).unsqueeze(0)
+        ff = torch.arange(f, device=dev).unsqueeze(0)
         tmask = (tt >= t0) & (tt < t0 + tw)
         fmask = (ff >= f0) & (ff < f0 + fw)
         mask = tmask.unsqueeze(-1) | fmask.unsqueeze(1)
         return x.masked_fill(mask, 0.0)
 
 
+def as_tensor(a: np.ndarray | torch.Tensor, device: torch.device | str = "cpu") -> torch.Tensor:
+    t = a if isinstance(a, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(a))
+    return t.to(device)
+
+
 @torch.no_grad()
-def predict(model: nn.Module, x: np.ndarray, batch: int = 512) -> np.ndarray:
+def predict(model: nn.Module, x: np.ndarray | torch.Tensor, batch: int = 512) -> np.ndarray:
+    """Class predictions as a NumPy array; x is moved to the model's device."""
     model.eval()
-    out = [model(torch.from_numpy(x[i:i + batch])).argmax(dim=1).numpy() for i in range(0, len(x), batch)]
+    device = next(model.parameters()).device
+    out = [model(as_tensor(x[i:i + batch], device)).argmax(dim=1).cpu().numpy()
+           for i in range(0, len(x), batch)]
     return np.concatenate(out)
 
 
@@ -132,20 +145,24 @@ def confusion(y_true: np.ndarray, y_pred: np.ndarray, n_classes: int) -> np.ndar
     return m
 
 
-def train_epoch(model: nn.Module, opt: torch.optim.Optimizer, sched, x: np.ndarray, y: np.ndarray,
+def train_epoch(model: nn.Module, opt: torch.optim.Optimizer, sched, x: torch.Tensor, y: torch.Tensor,
                 idx: np.ndarray, augment: Augment, gen: torch.Generator, batch: int) -> float:
+    """One pass over `idx`. x and y are tensors already on the training device."""
+    if len(idx) == 0:
+        raise ValueError("empty epoch: no keyword clip in the training set?")
     model.train()
     loss_fn = nn.CrossEntropyLoss()
-    total, count = 0.0, 0
+    total = torch.zeros((), device=x.device)
+    count = 0
     for i in range(0, len(idx), batch):
-        b = idx[i:i + batch]
-        xb = augment(torch.from_numpy(x[b]), gen)
-        yb = torch.from_numpy(y[b])
-        loss = loss_fn(model(xb), yb)
+        b = torch.from_numpy(idx[i:i + batch]).to(x.device)
+        xb = augment(x[b], gen)
+        loss = loss_fn(model(xb), y[b])
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
         sched.step()
-        total += float(loss.detach()) * len(b)
+        # summed on the device: no GPU -> CPU sync at every step
+        total += loss.detach() * len(b)
         count += len(b)
-    return total / count
+    return float(total) / count

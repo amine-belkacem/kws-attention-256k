@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -23,13 +24,18 @@ import torch
 
 from kwsatt.dataset import LABELS
 from kwsatt.models.dscnn import DSCNN, QuantDSCNN, count_macs, count_params
-from kwsatt.train import Augment, Normaliser, balanced_indices, confusion, load_split, predict, train_epoch
+from kwsatt.train import (Augment, Normaliser, as_tensor, balanced_indices, confusion, load_split, predict,
+                          train_epoch)
 
 REPO = Path(__file__).resolve().parent.parent
 VAL_BALANCE_SEED = 1234  # fixed: the same rebalanced validation set for every run
 
 
 def git_commit() -> str:
+    # On Kaggle the code is embedded in the notebook, with no .git folder; the
+    # notebook passes the commit it was built from.
+    if os.environ.get("KWSATT_GIT_COMMIT"):
+        return os.environ["KWSATT_GIT_COMMIT"]
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO, text=True).strip()
     except (OSError, subprocess.CalledProcessError):
@@ -38,7 +44,9 @@ def git_commit() -> str:
 
 def run_phase(model, x, y, xv, yv, val_idx, epochs, lr, augment, seed, batch, label, on_epoch=None):
     """AdamW + cosine decay per step. Keeps the state dict of the best
-    validation epoch (ties: the earlier one)."""
+    validation epoch (ties: the earlier one). x is a tensor on the training
+    device, y a NumPy array (used for the balanced sampling)."""
+    y_dev = as_tensor(y, x.device)
     rng = np.random.default_rng(seed)
     gen = torch.Generator().manual_seed(seed)
     steps_per_epoch = -(-len(balanced_indices(y, np.random.default_rng(0))) // batch)
@@ -49,7 +57,7 @@ def run_phase(model, x, y, xv, yv, val_idx, epochs, lr, augment, seed, batch, la
         if on_epoch is not None:
             on_epoch(epoch)
         t0 = time.perf_counter()
-        loss = train_epoch(model, opt, sched, x, y, balanced_indices(y, rng), augment, gen, batch)
+        loss = train_epoch(model, opt, sched, x, y_dev, balanced_indices(y, rng), augment, gen, batch)
         val_acc = float((predict(model, xv[val_idx]) == yv[val_idx]).mean())
         history.append({"epoch": epoch, "loss": loss, "val_acc": val_acc, "seconds": time.perf_counter() - t0})
         print(f"  [{label}] epoch {epoch + 1:2d}/{epochs}  loss {loss:.4f}  val {100 * val_acc:.2f} %"
@@ -72,33 +80,49 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--qat-lr", type=float, default=2e-4)
     ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--device", default="cpu", help="cpu, cuda or auto")
+    ap.add_argument("--max-train-clips", type=int, default=0,
+                    help="smoke test only: keep the first N training clips (0 = all)")
     args = ap.parse_args()
+    if args.device == "auto":
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(args.device)
 
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
     args.out.mkdir(parents=True, exist_ok=True)
 
     train, val, test = (load_split(args.data / f"{s}.npz") for s in ("train", "validation", "test"))
+    if args.max_train_clips:
+        # random subset: the manifest is sorted by word, so the first N clips
+        # would all be unknown words
+        keep = np.sort(np.random.default_rng(args.seed).choice(len(train.y), args.max_train_clips, replace=False))
+        train.x, train.y = train.x[keep], train.y[keep]
     norm = Normaliser.fit(train.x)
-    x, xv, xt = norm(train.x), norm(val.x), norm(test.x)
+    x = as_tensor(norm(train.x), device)
+    xv, xt = norm(val.x), norm(test.x)
     del train.x  # keeps peak memory under the 7 GB of my laptop
     val_idx = np.sort(balanced_indices(val.y, np.random.default_rng(VAL_BALANCE_SEED)))
     augment = Augment(norm.floor)
 
     model = DSCNN()
-    print(f"seed {args.seed}: {count_params(model)} parameters, {count_macs(model)} MACs", flush=True)
+    print(f"seed {args.seed}: {count_params(model)} parameters, {count_macs(model)} MACs, device {device}",
+          flush=True)
+    model.to(device)
     t_start = time.perf_counter()
     val_float, hist_float = run_phase(model, x, train.y, xv, val.y, val_idx, args.epochs, args.lr,
                                       augment, args.seed, args.batch, "float")
     pred_float = predict(model, xt)
 
-    qmodel = QuantDSCNN(model)
+    qmodel = QuantDSCNN(model).to(device)
     freeze_from = args.qat_epochs - args.freeze_observers
     val_int8, hist_int8 = run_phase(
         qmodel, x, train.y, xv, val.y, val_idx, args.qat_epochs, args.qat_lr, augment, args.seed + 1000,
         args.batch, "qat", on_epoch=lambda e: qmodel.set_observing(e < freeze_from))
     pred_int8 = predict(qmodel, xt)
 
+    model.cpu()
+    qmodel.cpu()
     result = {
         "model": "dscnn",
         "seed": args.seed,
@@ -113,7 +137,8 @@ def main() -> int:
         "normaliser": {"mean": norm.mean.tolist(), "std": norm.std.tolist()},
         "config": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()},
         "env": {"torch": torch.__version__, "numpy": np.__version__, "python": platform.python_version(),
-                "cpu": platform.processor(), "git_commit": git_commit()},
+                "cpu": platform.processor(), "git_commit": git_commit(), "device": str(device),
+                "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None},
         "train_seconds": time.perf_counter() - t_start,
     }
     stem = args.out / f"dscnn_seed{args.seed}"
