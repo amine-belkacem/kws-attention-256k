@@ -27,25 +27,38 @@ jobs:
         sanitize: [OFF, ON]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Golden vectors (NumPy only)
+        run: |
+          pip install numpy==2.5.4
+          pip install -e . --no-deps
+          python scripts/gen_golden.py --out ${{ github.workspace }}/golden
       - name: Configure
         run: >
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
           -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DTA_SANITIZE=${{ matrix.sanitize }}
+          -DTA_GOLDEN=${{ github.workspace }}/golden
       - run: cmake --build build -j
       - run: ctest --test-dir build --output-on-failure -V
 
   c-cortex-m-build:
     # No board in CI: this only proves the runtime compiles for a Cortex-M4F
-    # with -Werror (no hosted-only calls, no heap). It runs nothing.
+    # with -Werror (no hosted-only calls, no heap), and reports code size and
+    # the stack frame of every function (-fstack-usage). It runs nothing.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y gcc-arm-none-eabi
       - name: Compile the runtime for Cortex-M4F
         run: |
+          mkdir -p /tmp/m4
           for f in runtime/src/*.c; do
             arm-none-eabi-gcc -std=c99 -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
-              -Os -Wall -Wextra -Wpedantic -Wconversion -Werror -ffreestanding \
-              -Iruntime/include -c "$f" -o "/tmp/$(basename "$f" .c).o"
+              -Os -Wall -Wextra -Wpedantic -Wconversion -Werror -ffreestanding -fstack-usage \
+              -Iruntime/include -c "$f" -o "/tmp/m4/$(basename "$f" .c).o"
           done
-          arm-none-eabi-size /tmp/*.o
+          arm-none-eabi-size /tmp/m4/*.o
+          echo "stack frame per function, bytes:"
+          cat /tmp/m4/*.su | sort -k2 -n -r

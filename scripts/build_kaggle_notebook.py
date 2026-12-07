@@ -1,17 +1,17 @@
-"""Build the Kaggle bootstrap for milestone 1.
+"""Build the Kaggle bootstrap of a milestone (kaggle_j1.py, kaggle_j2.py...).
 
 The repository is private, so Kaggle can't clone it. Instead a single notebook
 cell carries the files it needs as one base64 tar.gz, plus the commit they
-were taken from, and then runs scripts/kaggle_j1.py. The cell prints the
+were taken from, and then runs scripts/kaggle_<milestone>.py. The cell prints the
 SHA-256 of the archive it decoded, so I can check that what reached Kaggle is
 exactly what was built here. The build refuses to run when an embedded file
 differs from HEAD (unless --allow-dirty, for trying things out).
 
 Outputs:
-  notebooks/kaggle_j1_bootstrap.py   the cell, as plain text (to paste or type)
-  notebooks/kaggle_j1.ipynb          the same cell in a notebook (to import)
+  notebooks/kaggle_<m>_bootstrap.py  the cell, as plain text
+  notebooks/kaggle_<m>.ipynb         the same cell in a notebook (to import)
 
-    python scripts/build_kaggle_notebook.py
+    python scripts/build_kaggle_notebook.py --milestone j2
 """
 
 from __future__ import annotations
@@ -30,26 +30,31 @@ REPO = Path(__file__).resolve().parent.parent
 OUT_DIR = REPO / "notebooks"
 WORKDIR = "/tmp/kws"
 
-# Everything the Kaggle run needs, relative to the repository root.
-EMBEDDED = [
+# Everything a Kaggle run needs, relative to the repository root: the whole
+# Python package, every script and test, and the C runtime, so any milestone
+# driver runs from the same archive.
+EMBED_PATTERNS = [
     "pyproject.toml",
-    "tools/kwsatt/__init__.py",
-    "tools/kwsatt/audio.py",
-    "tools/kwsatt/features.py",
-    "tools/kwsatt/dataset.py",
-    "tools/kwsatt/quant.py",
-    "tools/kwsatt/train.py",
-    "tools/kwsatt/models/__init__.py",
-    "tools/kwsatt/models/dscnn.py",
-    "scripts/prepare_data.py",
-    "scripts/train_dscnn.py",
-    "scripts/report_j1.py",
-    "scripts/kaggle_j1.py",
-    "tests/python/test_features.py",
-    "tests/python/test_dataset.py",
-    "tests/python/test_dscnn_quant.py",
     "splits/summary.json",
+    "tools/kwsatt/**/*.py",
+    "scripts/*.py",
+    "tests/python/*.py",
+    "tests/c/*.c",
+    "tests/c/*.h",
+    "runtime/include/ta/*.h",
+    "runtime/src/*.c",
+    "apps/*.c",
 ]
+
+
+def embedded_files() -> list[str]:
+    files = set()
+    for pattern in EMBED_PATTERNS:
+        files.update(p.relative_to(REPO).as_posix() for p in REPO.glob(pattern) if p.is_file())
+    return sorted(files)
+
+
+EMBEDDED = embedded_files()
 
 
 def git(*args: str) -> str:
@@ -74,7 +79,7 @@ def unpack(archive: bytes) -> dict[str, bytes]:
         return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
 
 
-def bootstrap_cell(archive: bytes, commit: str) -> str:
+def bootstrap_cell(archive: bytes, commit: str, driver: str = "kaggle_j1.py") -> str:
     """One line for the blob (no brackets or quotes inside it, so an editor
     that auto-closes them can't damage it), then the unpack-and-run code."""
     b64 = base64.b64encode(archive).decode("ascii")
@@ -85,17 +90,17 @@ def bootstrap_cell(archive: bytes, commit: str) -> str:
         f'print("archive sha256", hashlib.sha256(d).hexdigest(), len(d), "bytes")\n'
         f'tarfile.open(fileobj=io.BytesIO(d), mode="r:gz").extractall("{WORKDIR}", filter="data")\n'
         f'os.environ["KWSATT_GIT_COMMIT"] = "{commit}"\n'
-        f'sys.argv = ["kaggle_j1.py"]\n'
-        f'runpy.run_path("{WORKDIR}/scripts/kaggle_j1.py", run_name="__main__")\n'
+        f'sys.argv = ["{driver}"]\n'
+        f'runpy.run_path("{WORKDIR}/scripts/{driver}", run_name="__main__")\n'
     )
 
 
-def notebook(cell: str, commit: str) -> dict:
+def notebook(cell: str, commit: str, milestone: str) -> dict:
     intro = (
-        "# kws-attention-256k: milestone 1 on Kaggle\n\n"
-        f"DS-CNN baseline, float then int8 QAT, seeds 0-2. The cell below carries the code of the private "
-        f"repository at commit `{commit}` and runs `scripts/kaggle_j1.py`.\n\n"
-        "Settings needed: **Accelerator = GPU**, **Internet = on**. Output: `/kaggle/working/results_j1.zip`."
+        f"# kws-attention-256k: milestone {milestone[1:]} on Kaggle\n\n"
+        f"The cell below carries the code of the private repository at commit `{commit}` and runs "
+        f"`scripts/kaggle_{milestone}.py`; that script says what the run does.\n\n"
+        "Settings needed: **Accelerator = GPU**, **Internet = on**."
     )
     return {"cells": [{"cell_type": "markdown", "metadata": {}, "source": intro.splitlines(keepends=True)},
                       {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
@@ -107,6 +112,7 @@ def notebook(cell: str, commit: str) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--milestone", default="j1", choices=["j1", "j2"])
     ap.add_argument("--allow-dirty", action="store_true")
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
     args = ap.parse_args()
@@ -119,12 +125,13 @@ def main() -> int:
     # Read as text and re-encode, so Windows CRLF working copies give LF files.
     files = {rel: (REPO / rel).read_text(encoding="utf-8").encode("utf-8") for rel in EMBEDDED}
     archive = pack(files)
-    cell = bootstrap_cell(archive, commit)
+    driver = f"kaggle_{args.milestone}.py"
+    cell = bootstrap_cell(archive, commit, driver)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    (args.out_dir / "kaggle_j1_bootstrap.py").write_bytes(cell.encode("ascii"))
-    (args.out_dir / "kaggle_j1.ipynb").write_bytes(
-        (json.dumps(notebook(cell, commit), indent=1) + "\n").encode("utf-8"))
+    (args.out_dir / f"kaggle_{args.milestone}_bootstrap.py").write_bytes(cell.encode("ascii"))
+    (args.out_dir / f"kaggle_{args.milestone}.ipynb").write_bytes(
+        (json.dumps(notebook(cell, commit, args.milestone), indent=1) + "\n").encode("utf-8"))
     print(f"commit {commit}, {len(files)} files, archive {len(archive)} bytes, "
           f"sha256 {hashlib.sha256(archive).hexdigest()}, cell {len(cell)} characters")
     return 0
