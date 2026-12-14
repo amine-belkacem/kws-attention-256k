@@ -67,7 +67,10 @@ def main() -> int:
     c_out = args.out / f"c_logits_seed{args.seed}.bin"
     t0 = time.perf_counter()
     run = subprocess.run([str(args.ta_run), str(stem.with_suffix(".tam")), str(inputs), str(c_out), "--measure"],
-                         capture_output=True, text=True, check=True)
+                         capture_output=True, text=True)
+    if run.returncode != 0:
+        print(run.stdout + run.stderr, file=sys.stderr, flush=True)
+        raise SystemExit(f"ECHEC ta_run exit code {run.returncode}")
     t_c = time.perf_counter() - t0
     measured = dict(line.split() for line in run.stdout.splitlines() if " " in line and "ran" not in line)
     logits_c = np.frombuffer(c_out.read_bytes(), dtype="<i4").reshape(logits_np.shape)

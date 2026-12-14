@@ -19,7 +19,7 @@
 #include "ta/model.h"
 
 #define ARENA_CAPACITY (512u * 1024u) /* larger than any plan, so overruns show up */
-#define MAX_FILE (8u * 1024u * 1024u)
+#define MAX_FILE (256ul * 1024ul * 1024ul) /* sanity cap; buffers are sized to the file */
 
 static uint8_t g_arena_buf[ARENA_CAPACITY + 2u * TA_GUARD_BYTES];
 
@@ -30,12 +30,21 @@ static uint8_t *read_file(const char *path, size_t *size)
         fprintf(stderr, "cannot open %s\n", path);
         return NULL;
     }
-    uint8_t *buf = malloc(MAX_FILE);
-    size_t n = buf ? fread(buf, 1, MAX_FILE, f) : 0;
-    int too_big = buf && n == MAX_FILE && fgetc(f) != EOF;
+    long len = -1;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        len = ftell(f);
+    }
+    if (len < 0 || (unsigned long)len > MAX_FILE || fseek(f, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "%s: %s\n", path, len < 0 ? "cannot get size" : "file too large");
+        fclose(f);
+        return NULL;
+    }
+    const size_t want = (size_t)len;
+    uint8_t *buf = malloc(want > 0 ? want : 1u);
+    size_t n = buf ? fread(buf, 1, want, f) : 0;
     fclose(f);
-    if (buf == NULL || too_big) {
-        fprintf(stderr, "%s: %s\n", path, buf ? "file too large" : "out of memory");
+    if (buf == NULL || n != want) {
+        fprintf(stderr, "%s: %s\n", path, buf ? "short read" : "out of memory");
         free(buf);
         return NULL;
     }
